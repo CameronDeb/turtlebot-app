@@ -379,21 +379,33 @@ class Robot:
         return min(vps, key=lambda v: self.world.lab.travel(self.here, v))
 
     def remember(self, sightings, now, at, checked_area):
-        """Same rules as control.memory: merge by label within MERGE_R; then everything in view that wasn't
-        seen is marked 'not there' (and the change model learns from every remembered spot it looked at)."""
-        seen_ids = set()
+        """Same rules as control.memory: a sighting is the same object as the nearest remembered one of that label
+        within the merge gate (which grows with how uncertain both positions are); other copies of it that the
+        sighting also explains are merged in. Then everything in view that no sighting explains is marked 'not
+        there' (and the change model learns from every remembered spot it looked at)."""
+        seen_ids, explained = set(), set()
         for label, x, y, score, _ in sightings:
-            near = [b for b in self.beliefs if b.label == label and math.hypot(b.x - x, b.y - y) <= MERGE_R]
+            sig = revisit.sighting_sigma(math.dist(at, (x, y)))
+            near = [b for b in self.beliefs if b.label == label and b.status != "gone"
+                    and math.hypot(b.x - x, b.y - y) <= revisit.merge_gate(b.sigma, sig)]
+            near.sort(key=lambda b: math.hypot(b.x - x, b.y - y))
             if near:
-                b = min(near, key=lambda b: math.hypot(b.x - x, b.y - y))
+                b = near[0]
                 if self.policy.learns and b.id not in seen_ids:
                     revisit.learn_from_check(self.model, b, now, found=True)
-                w_old, w = b.views, 1
-                b.x = (b.x * w_old + x * w) / (w_old + w)
-                b.y = (b.y * w_old + y * w) / (w_old + w)
+                b.x, b.y, b.sigma = revisit.fuse(b.x, b.y, b.sigma, x, y, sig)
                 b.views += 1
+                for dup in near[1:]:  # the same object remembered twice: fold the copy in
+                    if dup.id in seen_ids:
+                        continue
+                    b.x, b.y, b.sigma = revisit.fuse(b.x, b.y, b.sigma, dup.x, dup.y, dup.sigma)
+                    b.views += dup.views
+                    b.best_score = max(b.best_score, dup.best_score)
+                    b.view_dirs = sorted(set(b.view_dirs) | set(dup.view_dirs))
+                    dup.status = "gone"
+                    explained.add(dup.id)
             else:
-                b = Belief(self._next_id, label, x, y, now, views=1, best_score=score)
+                b = Belief(self._next_id, label, x, y, now, views=1, best_score=score, sigma=sig)
                 self._next_id += 1
                 self.beliefs.append(b)
                 if self.initialised and self.policy.learns:
@@ -405,8 +417,9 @@ class Robot:
             if all(abs((vd - v + 180) % 360 - 180) >= 20 for v in b.view_dirs):
                 b.view_dirs.append(round(vd, 1))
             seen_ids.add(b.id)
+        self.beliefs = [b for b in self.beliefs if b.status != "gone"]
         for b in self.beliefs:
-            if b.id in seen_ids or b.status != "present" or not checked_area(b):
+            if b.id in seen_ids or b.id in explained or b.status != "present" or not checked_area(b):
                 continue
             if self.policy.learns:
                 revisit.learn_from_check(self.model, b, now, found=False)
@@ -485,21 +498,29 @@ class Robot:
             return None
 
         cands = [b for b in self.beliefs if b.label == label]
-        for b in self.policy.request_order(cands, self.here, self.world.lab.travel, now, self.model):
-            if spent() + self.world.lab.travel(self.here, self.view_of(b)) > budget:
-                break
-            obj = found_in(self.check(b, now, "req_travel"))
+        spots = list(self.spots)
+        searched = False
+        while True:
+            pick = self.policy.request_next(cands, spots, self.here, self.world.lab.travel, now, self.model)
+            if pick is None:
+                return False
+            kind, item = pick
+            where = self.view_of(item) if kind == "check" else (item.x, item.y)
+            if spent() + self.world.lab.travel(self.here, where) > budget:
+                return False
+            if kind == "check":
+                cands.remove(item)
+                obj = found_in(self.check(item, now, "req_travel"))
+                if obj is None:
+                    self.stats["wasted"] += 1
+            else:
+                spots.remove(item)
+                if not searched:
+                    searched = True
+                    self.stats["searched"] += 1
+                obj = found_in(self.look_all_round(item, now, "req_travel"))
             if obj is not None:
                 return self._deliver(obj, now, budget, spent)
-            self.stats["wasted"] += 1
-        self.stats["searched"] += 1
-        for s in self.policy.search_order(self.spots, self.here, self.world.lab.travel, now, self.model):
-            if spent() + self.world.lab.travel(self.here, (s.x, s.y)) > budget:
-                break
-            obj = found_in(self.look_all_round(s, now, "req_travel"))
-            if obj is not None:
-                return self._deliver(obj, now, budget, spent)
-        return False
 
     def _deliver(self, obj, now, budget, spent):
         vps = self.world.lab.viewpoints((obj.x, obj.y))

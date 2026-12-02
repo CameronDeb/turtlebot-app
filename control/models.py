@@ -234,7 +234,8 @@ class MemoryCheck(models.Model):
     when = models.DateTimeField()
     hours_since_seen = models.FloatField()
     found = models.BooleanField()
-    moved_share = models.FloatField(default=0.0)  # 'not found' split: share put down to 'it was moved'
+    moved_share = models.FloatField(default=0.0)  # 'not found' split at the time: share put down to 'it was moved'
+    p_false = models.FloatField(default=0.0)  # chance the entry was a false positive (for the rate fit)
     job = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
 
     class Meta:

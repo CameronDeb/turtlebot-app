@@ -14,6 +14,7 @@ from .models import Job, MemoryCheck, ObjectMemory
 
 SPOTS = 10  # search spots kept
 SPOT_MIN_GAP = 1.2  # m between search spots
+P_MISS = 0.1  # chance a check from 0.8-1.3 m misses an object that is there
 TRAVEL_DETOUR = 1.3  # straight-line distance x this ~ distance along the floor (no global planner on the PC yet)
 
 
@@ -45,8 +46,7 @@ def change_model(frame="map"):
     """Rebuilt from the full history each time (a few hundred rows at most)."""
     m = revisit.ChangeModel()
     for c in MemoryCheck.objects.filter(frame=frame).order_by("when"):
-        m.observe(c.x, c.y, c.hours_since_seen, 1.0 if not c.found and c.moved_share >= 0.999 else c.moved_share,
-                  when=hours(c.when) if c.moved_share >= 0.5 else None)
+        m.observe(c.x, c.y, c.hours_since_seen, c.found, p_false=c.p_false, p_miss=P_MISS, when=hours(c.when))
     first = ObjectMemory.objects.filter(frame=frame).order_by("first_seen").first()
     if first is not None:
         # objects first seen well after the memory began turned up somewhere new: that's where moved things go
@@ -114,17 +114,19 @@ def record_check(entry, found, job=None, model=None, when=None, seen_before=None
         b.last_seen = hours(seen_before)
     h = max(0.0, hours(when) - b.last_seen)
     share = 0.0
+    pf = revisit.p_false(b)
     if not found:
         model = model or change_model(entry.frame)
-        pf = revisit.p_false(b)
         pm = revisit.p_moved(b, hours(when), model)
-        not_found = pf + (1 - pf) * (pm + (1 - pm) * 0.1)
+        not_found = pf + (1 - pf) * (pm + (1 - pm) * P_MISS)
         share = (1 - pf) * pm / not_found if not_found > 0 else 0.0
         entry.status = ObjectMemory.MISSING
+    if (b.touched is not None and b.touched >= b.last_seen) or b.status != "present":
+        h = 0.0  # handed over / already missing: tells nothing about how busy the area is (the fit skips h = 0)
     entry.last_checked = when
     entry.save(update_fields=["status", "last_checked"])
     return MemoryCheck.objects.create(entry=entry, label=entry.label, x=entry.x, y=entry.y, frame=entry.frame, when=when,
-                                      hours_since_seen=h, found=found, moved_share=share, job=job)
+                                      hours_since_seen=h, found=found, moved_share=share, p_false=pf, job=job)
 
 
 def chance_still_there(frame="map"):

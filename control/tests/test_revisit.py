@@ -46,23 +46,37 @@ class PolicyMathTests(SimpleTestCase):
     def test_change_model_learns_busy_and_quiet_areas(self):
         m = ChangeModel()
         for k in range(10):
-            m.observe(0.5, 0.5, 4.0, 1.0)  # desk: moved every time it was checked
-            m.observe(6.5, 6.5, 4.0, 0.0)  # shelf: never
+            m.observe(0.5, 0.5, 4.0, found=False)  # desk: moved every time it was checked
+            m.observe(6.5, 6.5, 4.0, found=True)  # shelf: never
         self.assertGreater(m.rate(0.5, 0.5), 5 * m.rate(6.5, 6.5))
+
+    def test_rate_fit_is_not_fooled_by_long_gaps(self):
+        # moves at 0.2/h, checked once a night (15 h): almost always "moved" - counting 1 move per 15 h would say
+        # 0.067/h; the right likelihood recovers a rate near the truth
+        import random
+        rng = random.Random(1)
+        m = ChangeModel()
+        for _ in range(60):
+            m.observe(0.5, 0.5, 15.0, found=rng.random() < math.exp(-0.2 * 15.0))
+            m.observe(0.5, 0.5, 1.0, found=rng.random() < math.exp(-0.2 * 1.0))
+        self.assertGreater(m.rate(0.5, 0.5), 0.12)
+        self.assertLess(m.rate(0.5, 0.5), 0.35)
 
     def test_recent_change_nearby_raises_the_rate_for_a_while(self):
         m = ChangeModel()
         base = m.rate(2.0, 2.0, now=10.0)
-        m.observe(2.5, 2.0, 3.0, 1.0, when=10.0)
+        m.observe(2.5, 2.0, 3.0, found=False, when=10.0)
         self.assertGreater(m.rate(2.0, 2.0, now=10.5), base + 0.1)
         self.assertLess(m.rate(2.0, 2.0, now=40.0) - m.rate(2.0, 2.0), 0.01)
 
     def test_not_found_is_blamed_on_a_false_positive_when_that_is_likelier(self):
-        m = ChangeModel()
-        phantom = Belief(1, "mug", 3.0, 3.0, last_seen=0.0, best_score=0.41)  # one weak sighting
-        revisit.learn_from_check(m, phantom, 0.5, found=False)
-        events, _ = m.stats[m._key(3.0, 3.0)]
-        self.assertLess(events, 0.2)
+        weak, strong = ChangeModel(), ChangeModel()
+        for k in range(5):
+            phantom = Belief(k, "mug", 3.0, 3.0, last_seen=0.0, best_score=0.41)  # one weak sighting each
+            revisit.learn_from_check(weak, phantom, 1.0, found=False)
+            real = Belief(k, "mug", 3.0, 3.0, last_seen=0.0, best_score=0.8, views=3)
+            revisit.learn_from_check(strong, real, 1.0, found=False)
+        self.assertLess(weak.rate(3.0, 3.0), 0.5 * strong.rate(3.0, 3.0))
 
     def test_request_order_tries_likely_spots_first_and_skips_stale_ones(self):
         m = ChangeModel()
@@ -72,8 +86,15 @@ class PolicyMathTests(SimpleTestCase):
         phantom = Belief(3, "mug", 0.5, 0.5, last_seen=99.0, best_score=0.41)
         ours = revisit.OursPolicy().request_order([fresh_far, old_near, phantom], (0, 0), straight, now, m)
         # the doubtful sighting next to the robot is worth a quick look first (chance per metre), then the fresh
-        # one; the 90 h old one is probably gone: search instead of driving there
-        self.assertEqual([b.id for b in ours], [3, 1])
+        # one; the 90 h old one last
+        self.assertEqual([b.id for b in ours], [3, 1, 2])
+        # in one queue with places to search from, the 90 h old spot loses to looking around right here
+        pick = revisit.OursPolicy().request_next([old_near], [Spot(0.0, 0.0), Spot(5.0, 5.0)], (0, 0), straight,
+                                                 now, m)
+        self.assertEqual(pick[0], "look")
+        self.assertEqual((pick[1].x, pick[1].y), (0.0, 0.0))
+        pick = revisit.OursPolicy().request_next([fresh_far], [Spot(0.0, 0.0)], (0, 0), straight, now, m)
+        self.assertEqual(pick, ("check", fresh_far))
         age = revisit.AgePolicy().request_order([fresh_far, old_near, phantom], (0, 0), straight, now, m)
         self.assertEqual([b.id for b in age], [1, 3, 2])
 

@@ -18,13 +18,20 @@ import math
 from django.db import transaction
 from django.utils import timezone
 
+from . import revisit
 from .detector import clean_query
 from .models import ObjectMemory
 
-MERGE_RADIUS = 0.5  # m: a sighting this close to an entry with the same label is the same object
+MERGE_RADIUS = 0.5  # m: a sighting at least this close to an entry with the same label is the same object (further
+# apart, revisit.merge_gate decides from how uncertain both positions are: far sightings are rougher)
 MIN_SCORE = 0.40  # weaker detections aren't remembered (Grounding DINO false positives sit around 0.3-0.4)
 MAX_DISTANCE = 4.0  # m: positions from further away are too rough to remember
 DIR_BIN_DEG = 20.0  # viewing directions closer than this count as the same view
+
+
+def entry_sigma(e):
+    """Position uncertainty of a remembered entry (m): one sighting's error, shrinking with more views."""
+    return max(0.04, revisit.sighting_sigma(e.last_distance) / math.sqrt(max(1, e.views)))
 
 
 def to_map(xy, m2o):
@@ -73,9 +80,10 @@ def record_sighting(label, xy_odom, score, robot_xy_odom, m2o, distance=None, ph
     view_dir = math.degrees(math.atan2(ry - y, rx - x))
     w = _sighting_weight(score, distance) * weight
     with transaction.atomic():
+        sig = revisit.sighting_sigma(distance)
         near = [
             e for e in ObjectMemory.objects.select_for_update().filter(label=label, frame=frame)
-            if math.hypot(e.x - x, e.y - y) <= MERGE_RADIUS
+            if math.hypot(e.x - x, e.y - y) <= revisit.merge_gate(entry_sigma(e), sig)
         ]
         if near:
             e = min(near, key=lambda e: math.hypot(e.x - x, e.y - y))
