@@ -34,6 +34,8 @@ VARIANTS = {
     "ours-nearest-search": ("ours", {"busy_search": False}, {}),
     "ours-no-touch": ("ours", {}, {"use_touched": False}),
     "ours-no-explore": ("ours", {"explore": False}, {}),
+    "ours-no-learning": ("ours", {"learn": False}, {}),
+    "ours-threshold": ("ours", {"skip_p": 0.12}, {}),
 }
 
 

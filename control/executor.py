@@ -452,13 +452,10 @@ def do_find(ctx, p):
 
     # 1. Search. First where the memory says it was (most likely spot per metre first, skipping spots it has
     # probably been moved from); then all the way round from here; then from the search spots.
-    found = None
     if p.get("use_memory", True):
-        found = _try_memory(ctx, query, p.get("max_range", 25.0))
-    if found is None:
+        found = _request_search(ctx, query, p.get("max_range", 25.0))
+    else:
         found = _look_all_round(ctx, query)
-    if found is None and p.get("use_memory", True):
-        found = _search_spots(ctx, query, p.get("max_range", 25.0))
     if found is None:
         raise RobotError(
             f"couldn't see \"{query}\" anywhere around the robot{_ids(ctx)}. Try another spot or describe "
@@ -802,31 +799,54 @@ def _frame_and_m2o(ctx):
     return ("odom" if m2o is None else "map"), m2o
 
 
-def _try_memory(ctx, query, budget):
-    """Find step 1: try the remembered spots for `query`, best chance per metre first. Returns the sighting
-    (photo, data, dets) or None."""
+def _request_search(ctx, query, budget):
+    """Find step 1, one queue (search theory): remembered spots (chance = p_valid) and places to look all round
+    from - here first of all, then the search spots (chance = the rest, spread by where moved things turn up) -
+    always taking the best chance per metre next. Returns the sighting (photo, data, dets) or None."""
     frame, m2o = _frame_and_m2o(ctx)
     entries = {e.id: e for e in ObjectMemory.objects.filter(frame=frame, label=query, status=ObjectMemory.PRESENT)}
-    if not entries:
-        return None
-    model = revisit_app.change_model(frame)
+    cands = [revisit_app.belief_of(e) for e in entries.values()]
     pose = ctx.robot.pose()
     here = memory.to_map((pose.x, pose.y), m2o)
-    order = revisit.OursPolicy().request_order([revisit_app.belief_of(e) for e in entries.values()], here,
-                                               revisit_app.travel, revisit_app.now_h(), model)
+    spots = [revisit.Spot(*here)] + [s for s in revisit_app.search_spots(frame) if math.dist((s.x, s.y), here) > 0.8]
+    model = revisit_app.change_model(frame)
+    policy = revisit.OursPolicy()
     spent = 0.0
-    for b in order[:3]:
-        if spent > budget:
-            break
-        try:
-            found, d, hit = _check_entry(ctx, entries[b.id], m2o, label=query)
-        except RobotError as e:
-            logger.info("find: couldn't check the remembered %s: %s", query, e)
-            continue
-        spent += d
-        if found:
-            ctx.result["from_memory"] = True
-            return hit
+    while spent <= budget:
+        ctx.check()
+        pose = ctx.robot.pose()
+        here = memory.to_map((pose.x, pose.y), m2o)
+        pick = policy.request_next(cands, spots, here, revisit_app.travel, revisit_app.now_h(), model)
+        if pick is None:
+            return None
+        kind, item = pick
+        if kind == "check":
+            cands.remove(item)
+            try:
+                found, d, hit = _check_entry(ctx, entries[item.id], m2o, label=query)
+            except RobotError as e:
+                if "stopped" in str(e).lower():
+                    raise
+                logger.info("find: couldn't check the remembered %s: %s", query, e)
+                continue
+            spent += d
+            if found:
+                ctx.result["from_memory"] = True
+                return hit
+        else:
+            spots.remove(item)
+            goal = memory.to_odom((item.x, item.y), m2o)
+            if math.dist((pose.x, pose.y), goal) > 0.5:
+                try:
+                    spent += _navigate(ctx, goal, "a search spot", radius=0.3)
+                except RobotError as e:
+                    if "stopped" in str(e).lower():
+                        raise
+                    logger.info("find: skipped a search spot: %s", e)
+                    continue
+            found = _look_all_round(ctx, query)
+            if found is not None:
+                return found
     return None
 
 
@@ -844,36 +864,6 @@ def _look_all_round(ctx, query, scan_index=0):
         photo, data, dets = ctx.look(query, scan_index=scan_index + looked)
         looked += 1
     return photo, data, dets
-
-
-def _search_spots(ctx, query, budget):
-    """Find step 3: look all round from the search spots, where moved things have turned up most per metre first."""
-    frame, m2o = _frame_and_m2o(ctx)
-    spots = revisit_app.search_spots(frame)
-    if len(spots) < 2:
-        return None
-    pose = ctx.robot.pose()
-    here = memory.to_map((pose.x, pose.y), m2o)
-    order = revisit.OursPolicy().search_order(spots, here, revisit_app.travel, revisit_app.now_h(),
-                                              revisit_app.change_model(frame))
-    spent = 0.0
-    for s in order:
-        goal = memory.to_odom((s.x, s.y), m2o)
-        pose = ctx.robot.pose()
-        if math.dist((pose.x, pose.y), goal) < 0.8:
-            continue
-        if spent + revisit_app.travel((pose.x, pose.y), goal) > budget:
-            break
-        try:
-            spent += _navigate(ctx, goal, "a search spot", radius=0.3)
-        except RobotError as e:
-            logger.info("find: skipped a search spot: %s", e)
-            continue
-        found = _look_all_round(ctx, query)
-        ctx.result.setdefault("looks", []).append({"x": s.x, "y": s.y, "n": s.looks + 1})
-        if found is not None:
-            return found
-    return None
 
 
 def do_verify(ctx, p):
