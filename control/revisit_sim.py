@@ -18,6 +18,7 @@ Run: python manage.py revisit_experiment   (see that command for options)
 
 import heapq
 import math
+import os
 import random
 from array import array
 from dataclasses import dataclass
@@ -36,7 +37,9 @@ MERGE_R = 0.5  # m, same as memory.MERGE_RADIUS
 FOUND_R = 0.7  # m, a sighting this close to the remembered spot confirms it
 NEG_R = 2.5  # m, an expected object not seen within this distance (in view) counts as 'not there'
 
-DEFAULT_MAP = Path(r"C:\Users\uoavs\turtlebot-gs\results\lidar_map\run_06_L_map.png")
+# the lab's lidar map lives next to this repo, in the research repo's results (override: REVISIT_LAB_MAP)
+DEFAULT_MAP = Path(os.environ.get("REVISIT_LAB_MAP") or
+                   Path(__file__).resolve().parents[2] / "turtlebot-gs" / "results" / "lidar_map" / "run_06_L_map.png")
 MAP_ORIGIN = (-1.1026399092144086, -2.5570648967970566)
 MAP_RES = 0.012500000186264515
 
