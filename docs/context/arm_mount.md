@@ -1,5 +1,11 @@
 # SO-101 mount on the TurtleBot 4 (low, front corner, removable, for floor pickups)
 
+> **2026-11-30: second option drafted: on top of the top plate, above the camera.** Cameron's request; drilling the
+> plate is allowed. Files are in `hardware/so101_top_mount/` (generator, OpenSCAD, 1:1 drill template, README with
+> the measurements needed). It **can't reach the floor**: the shoulder ends up ~0.47 m up, so it reaches table and
+> shelf heights only. It also breaks Prof. Lee's "low" and "existing holes only" rules, so confirm with him before
+> drilling. The design below stays the floor-pickup option.
+
 Research notes 2026-11-18, revised the same day after Prof. Lee's requirements. Numbers marked **(CAD)** come from the
 official CAD (TurtleBot 4: github.com/turtlebot/turtlebot4-hardware; SO-101: github.com/TheRobotStudio/SO-ARM100).
 **(robot)** = read from our robot's TF. **(measure)** = check with calipers/tape before printing.

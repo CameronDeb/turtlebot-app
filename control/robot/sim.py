@@ -49,6 +49,8 @@ class SimRobotClient(RobotClient):
         # where the learned map's frame sits in odom (x, y, yaw), or None for "no map yet"; tests move it to check
         # that object memory survives an odom reset
         self.map_frame = (0.0, 0.0, 0.0)
+        self.camera_stuck = False  # True: like the real OAK-D after a power cycle, no frames until restarted
+        self.camera_restarts = 0
         self._lock = threading.Lock()
         self._busy = threading.Lock()
         self._stop = threading.Event()
@@ -85,7 +87,8 @@ class SimRobotClient(RobotClient):
                 "busy": self._busy.locked(),
                 "active": None,
                 "scan_age": None if self.docked else 0.1,
-                "camera": {"rgbd_age": 0.1, "depth_age": 0.1, "stock_age": None},
+                "camera": ({"rgbd_age": None, "depth_age": None, "stock_age": None} if self.camera_stuck
+                           else {"rgbd_age": 0.1, "depth_age": 0.1, "stock_age": None}),
                 "map_to_odom": None if self.map_frame is None else list(self.map_frame),
             }
 
@@ -287,6 +290,10 @@ class SimRobotClient(RobotClient):
                 continue
             out.append({"label": label, "box": [x0, y0, x1, y1], "distance": math.hypot(ahead, left)})
         return out
+
+    def restart_camera(self):
+        self.camera_restarts += 1
+        self.camera_stuck = False
 
     def photo(self):
         with self._lock:

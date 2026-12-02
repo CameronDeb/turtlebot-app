@@ -407,11 +407,17 @@ def _fill_distance(det, expected):
 
 
 SENSOR_WAIT = 30.0  # s; the TurtleBot's power saver stops the camera and lidar on the dock, and they take a while
+CAMERA_NUDGE = 10.0  # s without camera frames before restarting the camera (it can stay stuck after a power cycle)
 
 
-def _wait_for_sensors(ctx, timeout=SENSOR_WAIT):
-    """After undocking, wait until the lidar and a camera are streaming again."""
-    end = time.monotonic() + timeout
+def _wait_for_sensors(ctx, timeout=SENSOR_WAIT, nudge_after=None):
+    """After undocking, wait until the lidar and a camera are streaming again. If the camera stays silent, restart
+    it once and give it the full wait again."""
+    if nudge_after is None:
+        nudge_after = CAMERA_NUDGE
+    start = time.monotonic()
+    end = start + timeout
+    restarted = False
     while True:
         ctx.check()
         ctx.robot.warm_camera()
@@ -421,6 +427,15 @@ def _wait_for_sensors(ctx, timeout=SENSOR_WAIT):
         scan_ok = s.get("scan_age") is not None and s["scan_age"] < 1.0
         if cam_ok and scan_ok:
             return
+        if not cam_ok and not restarted and time.monotonic() - start > nudge_after:
+            restarted = True
+            logger.info("no camera frames %.0f s after undocking, restarting the camera", nudge_after)
+            try:
+                ctx.robot.restart_camera()
+            except RobotError as e:
+                logger.warning("camera restart failed: %s", e)
+            end = time.monotonic() + timeout
+            continue
         if time.monotonic() > end:
             missing = " and ".join(n for n, ok in (("camera", cam_ok), ("lidar", scan_ok)) if not ok)
             raise RobotError(f"the {missing} didn't start within {timeout:.0f} s of leaving the dock")
