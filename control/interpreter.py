@@ -46,6 +46,8 @@ _TURN = re.compile(rf"^(?:turn|rotate|spin)\s+(left|right)(?:\s+(?:by\s+)?{_NUM}
 _TURN_NUM_FIRST = re.compile(rf"^(?:turn|rotate|spin)\s+{_NUM}\s*(?:°|deg|degrees?)?\s+(?:to\s+the\s+)?(left|right)$", re.I)
 _TURN_AROUND = re.compile(r"^(?:turn|spin)\s+around$", re.I)
 _PHOTO = re.compile(r"^(?:take\s+(?:a\s+)?)?(?:picture|photo|pic|snapshot|snap)(?:\s+of\s+.*)?$", re.I)
+_REVISIT = re.compile(r"^(?:revisit|check\s+(?:the\s+)?(?:room|lab)|check\s+what(?:'s|\s+has)\s+changed)$", re.I)
+_VERIFY = re.compile(r"^(?:check|verify)\s+(?:on\s+|if\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+is\s+still\s+there)?$", re.I)
 _SCAN_FOR = re.compile(r"^(?:do\s+a\s+)?(?:scan|look\s+around)(?:\s+(?:the\s+)?(?:room|area))?\s+for\s+(.+)$", re.I)
 _SCAN = re.compile(r"^(?:do\s+a\s+)?(?:scan|look\s+around)(?:\s+(?:the\s+)?(?:room|area|around))?$", re.I)
 _RETURN = re.compile(
@@ -91,6 +93,10 @@ class RuleBasedInterpreter(Interpreter):
             return "turn", {"degrees": 180.0}
         if _PHOTO.match(c):
             return "photo", {}
+        if _REVISIT.match(c):
+            return "revisit", {}
+        if m := _VERIFY.match(c):
+            return "verify", {"object": m.group(1)}
         if m := _SCAN_FOR.match(c):
             names = [n.strip() for n in re.split(r",|\band\b", m.group(1)) if n.strip()]
             return "scan", {"objects": names}

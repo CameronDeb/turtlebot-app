@@ -113,6 +113,19 @@ def _job_dict(job):
     return d
 
 
+def _memory_rows():
+    from . import revisit_app
+
+    rows = [m.as_dict() for m in ObjectMemory.objects.order_by("-last_seen")[:40]]
+    try:
+        chance = {**revisit_app.chance_still_there("map"), **revisit_app.chance_still_there("odom")}
+    except Exception:  # noqa: BLE001 - the table must still show
+        chance = {}
+    for r in rows:
+        r["p_valid"] = round(chance.get(r["id"], 0.0), 2)
+    return rows
+
+
 @require_GET
 def api_state(request):
     robot = get_robot()
@@ -159,7 +172,7 @@ def api_state(request):
             "recent_jobs": [_job_dict(j) for j in Job.objects.all()[:12]],
             "trip": trip_state,
             "latest_photo": latest.as_dict() if latest else None,
-            "memory": [m.as_dict() for m in ObjectMemory.objects.order_by("-last_seen")[:40]],
+            "memory": _memory_rows(),
         }
     )
 

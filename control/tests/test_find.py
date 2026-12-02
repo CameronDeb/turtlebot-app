@@ -206,7 +206,7 @@ class FindParsingTests(SimpleTestCase):
     def test_validate(self):
         self.assertEqual(
             validate("find", {"object": "  The RED mug!! "}),
-            {"object": "red mug", "approach": True, "standoff": 0.3, "max_range": 25.0},
+            {"object": "red mug", "approach": True, "standoff": 0.3, "max_range": 25.0, "use_memory": True},
         )
         for bad in ({}, {"object": ""}, {"object": "!!"}, {"object": 3}, {"object": "x", "standoff": 5}):
             with self.assertRaises(CommandError):
