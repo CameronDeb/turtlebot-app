@@ -68,6 +68,7 @@ class Command(BaseCommand):
         p.add_argument("--sessions", type=int, default=120)
         p.add_argument("--maint-budget", type=float, default=10.0)
         p.add_argument("--request-budget", type=float, default=25.0)
+        p.add_argument("--map-jitter", type=float, default=0.0, help="per-session map misalignment, m (std dev)")
         p.add_argument("--out", default="")
 
     def handle(self, *a, **o):
@@ -82,10 +83,12 @@ class Command(BaseCommand):
             self.stdout.write(f"{'policy':22s} {'success':>13s} {'m/request':>12s} {'wasted/req':>12s} "
                               f"{'searched':>10s} {'idle m/sess':>12s} {'total m/sess':>13s}")
             report[sc] = {}
+            per_seed = {}
             for name in o["policies"]:
                 pol, pkw, rkw = VARIANTS[name]
                 rows = [rs.run(lab, pol, seed, sessions=o["sessions"], maint_budget=o["maint_budget"],
-                               request_budget=o["request_budget"], zone_rates=SCENARIOS[sc], policy_kw=pkw, **rkw)
+                               request_budget=o["request_budget"], zone_rates=SCENARIOS[sc], policy_kw=pkw,
+                               map_jitter=o["map_jitter"], **rkw)
                         for seed in range(1, o["seeds"] + 1)]
                 s = summarise(rows, o["sessions"])
                 report[sc][name] = {k: {"mean": m, "ci95": c} for k, (m, c) in s.items()}
@@ -98,6 +101,25 @@ class Command(BaseCommand):
                                   f"{f('wasted_per_request'):>12s} {s['searched_per_request'][0]:>10.2f} "
                                   f"{f('idle_travel_per_session', '{:.1f}'):>12s} "
                                   f"{f('total_travel_per_session', '{:.1f}'):>13s}")
+                per_seed[name] = rows
+            # paired differences: same lab histories (seeds), ours minus each baseline
+            if "ours" in per_seed:
+                for base in [b for b in ("age", "quality", "none") if b in per_seed]:
+                    diffs = {}
+                    for key, fn in (("success", lambda r: r["found"] / max(r["requests"], 1)),
+                                    ("m/request", lambda r: r["req_travel"] / max(r["requests"], 1)),
+                                    ("total m/session", lambda r: (r["maint_travel"] + r["req_travel"] + r["home_travel"])
+                                     / o["sessions"])):
+                        d = [fn(a) - fn(b) for a, b in zip(per_seed["ours"], per_seed[base])]
+                        m = st.mean(d)
+                        ci = 1.96 * st.stdev(d) / len(d) ** 0.5 if len(d) > 1 else 0.0
+                        wins = sum(1 for x in d if (x > 0 if key == "success" else x < 0))
+                        diffs[key] = {"mean": m, "ci95": ci, "seeds_better": wins}
+                    report[sc][f"ours_minus_{base}"] = diffs
+                    self.stdout.write(
+                        f"  ours - {base:8s} " + "   ".join(
+                            f"{k} {v['mean']:+.3f}±{v['ci95']:.3f} (better in {v['seeds_better']}/{len(per_seed['ours'])})"
+                            for k, v in diffs.items()))
         self.stdout.write(f"\n({time.time() - t0:.0f} s)")
         if o["out"]:
             with open(o["out"], "w") as fh:

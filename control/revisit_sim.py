@@ -355,6 +355,7 @@ class Robot:
         self.model = ChangeModel()
         self.asked = {}
         self.use_touched = use_touched
+        self.offset = (0.0, 0.0)  # this session's map misalignment: the robot's map frame minus the world
         self._next_id = 1
         self.spots = []  # Spot: search places (set by run())
         self.initialised = False  # after the first survey, new entries count as "moved things turning up"
@@ -413,8 +414,10 @@ class Robot:
             b.last_checked = now
 
     def look_here(self, now, facing, cover):
-        s = look(self.world, self.here, facing, cover, self.rng, self.labels)
-        here = self.here
+        ox, oy = self.offset
+        s = [(lab_, x + ox, y + oy, sc, o) for lab_, x, y, sc, o in
+             look(self.world, self.here, facing, cover, self.rng, self.labels)]
+        here = (self.here[0] + ox, self.here[1] + oy)  # where the robot thinks it is
         lab = self.world.lab
 
         def in_view(b):
@@ -539,7 +542,7 @@ def session_gaps(n, rng):
 
 
 def run(lab, policy_name, seed, sessions=120, maint_budget=10.0, request_budget=25.0, requests_per_session=3,
-        zone_rates=None, policy_kw=None, use_touched=True):
+        zone_rates=None, policy_kw=None, use_touched=True, map_jitter=0.0):
     """One policy, one seeded lab history. The room's changes and the requests are the same for every policy
     with the same seed (separate random streams); only what the robot does differs."""
     world = World(lab, seed, zone_rates)
@@ -560,6 +563,8 @@ def run(lab, policy_name, seed, sessions=120, maint_budget=10.0, request_budget=
     for gap in session_gaps(sessions, hist):
         world.step(gap, hist)
         now += gap
+        if map_jitter:  # localisation on the saved map lands slightly differently each session
+            robot.offset = (hist.gauss(0, map_jitter), hist.gauss(0, map_jitter))
         robot.here = dock
         robot.maintenance(now, maint_budget)
         asks = [hist.choices(OBJECTS, weights)[0][0] for _ in range(requests_per_session)]
