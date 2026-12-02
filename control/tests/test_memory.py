@@ -134,6 +134,21 @@ class RobotMemoryTests(TestCase):
         self.assertEqual(job.state, Job.SUCCEEDED, job.message)
         self.assertEqual(ObjectMemory.objects.count(), 0)
 
+    def test_find_restarts_a_stuck_camera(self):
+        from control import executor as ex
+
+        self.robot.docked = True
+        self.robot.camera_stuck = True  # as after the Nov 30 power cycle: plugged in, no frames
+        self.robot.objects = [("backpack", 2.5, 0.4)]
+        old = ex.CAMERA_NUDGE
+        ex.CAMERA_NUDGE = 0.2
+        try:
+            job = executor.submit("find", {"object": "backpack", "approach": False})
+        finally:
+            ex.CAMERA_NUDGE = old
+        self.assertEqual(job.state, Job.SUCCEEDED, job.message)
+        self.assertEqual(self.robot.camera_restarts, 1)
+
     def test_state_api_lists_memory(self):
         memory.record_sighting("chair", (2.0, 1.0), 0.8, (0, 0), (0, 0, 0))
         d = self.client.get(reverse("control:api_state")).json()

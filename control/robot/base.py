@@ -103,6 +103,11 @@ class RobotClient:
         """Tell the robot pictures are coming, so it starts receiving camera frames (the agent only subscribes to
         the camera while it is being used)."""
 
+    def restart_camera(self) -> None:
+        """Get a camera that isn't sending frames going again. Asking the agent for a photo does it: when no
+        frames come, the agent restarts the OAK-D (stop_camera / start_camera) and tries once more."""
+        self.photo()
+
     def scan(self):
         """Current lidar returns for route planning: (pose, [(x, y), ...] in the odom frame)."""
         raise NotImplementedError

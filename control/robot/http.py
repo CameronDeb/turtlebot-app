@@ -110,6 +110,10 @@ class HttpRobotClient(RobotClient):
         q = urllib.parse.urlencode({"bearing": f"{bearing_deg:.2f}", "width": f"{width_deg:.2f}"})
         return self._request("GET", f"/range?{q}", timeout=5.0).get("range")
 
+    def restart_camera(self):
+        # the agent's restart can take up to ~70 s (stop 20 s + start 40 s + settling), longer than a photo's 20 s
+        self._request("GET", "/photo", timeout=90.0)
+
     def warm_camera(self):
         self._request("GET", "/status?camera=1", timeout=3.0)
 

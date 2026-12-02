@@ -58,3 +58,13 @@
   scan for chair/backpack/potted plant/bottle/table → 7 places saved, all in the map frame. 6 real (4 chairs, table,
   the plant at 3.7 m, 0.77). 1 wrong: a furniture foot 0.6 m away labelled "table" (0.56). Detections at 0.35–0.38
   (a monitor as "chair", a table) were correctly not kept.
+
+- 2026-11-30: robot back on the dock; agent 1.8 restarted by hand (setsid nohup). OAK-D was stuck in its bootloader after the power cycle (USB 03e7:2485, no frames), so Find failed after 30 s. Fixed by hand with /oakd/stop_camera + start_camera. App fix: Find now restarts a silent camera once 10 s after undocking (`restart_camera` on the robot clients) and waits again. 76 tests pass.
+
+## Nov 30, 2026
+- Robot back on the dock (Cameron). Agent 1.8 restarted by ssh (detached with setsid/nohup); app connected,
+  docked, 48 % battery, mapping continued from the saved map. Camera frames were not checked.
+- SO-101 **top-plate mount** drafted in `hardware/so101_top_mount/` (see its README; summary at the top of
+  `arm_mount.md`). Needs Cameron's measurements first: front screw spacing, which way the flat edge faces, front
+  screw line to the front edge, and plate thickness/material. It can't pick from the floor, and Prof. Lee should OK
+  the drilling. The OpenSCAD file has not been rendered (no OpenSCAD on this PC).
