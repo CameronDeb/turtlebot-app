@@ -192,6 +192,8 @@ class ObjectMemory(models.Model):
     last_score = models.FloatField(default=0.0)
     last_distance = models.FloatField(null=True, blank=True)  # m from the robot at the last sighting
     last_photo = models.ForeignKey(Photo, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    # the robot itself drove up to it for someone (they probably took it): raises "moved since" for the policy
+    touched = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["label", "-last_seen"]
@@ -216,4 +218,27 @@ class ObjectMemory(models.Model):
             "last_score": round(self.last_score, 3),
             "last_distance": self.last_distance,
             "photo_url": self.last_photo.get_absolute_url() if self.last_photo_id else None,
+            "touched": self.touched.isoformat() if self.touched else None,
         }
+
+
+class MemoryCheck(models.Model):
+    """The robot went back and looked at a remembered object: was it still there? (what the revisit policy learns
+    its per-area change rates from)."""
+
+    entry = models.ForeignKey(ObjectMemory, null=True, on_delete=models.SET_NULL, related_name="checks")
+    label = models.CharField(max_length=60)
+    x = models.FloatField()  # where it was remembered (map frame)
+    y = models.FloatField()
+    frame = models.CharField(max_length=5, default="map")
+    when = models.DateTimeField()
+    hours_since_seen = models.FloatField()
+    found = models.BooleanField()
+    moved_share = models.FloatField(default=0.0)  # 'not found' split: share put down to 'it was moved'
+    job = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta:
+        ordering = ["-when"]
+
+    def __str__(self):
+        return f"{self.label} {'found' if self.found else 'not found'} at {self.when:%Y-%m-%d %H:%M}"
