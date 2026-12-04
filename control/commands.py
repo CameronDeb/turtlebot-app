@@ -7,6 +7,8 @@ MAX_FORWARD_M = 5.0  # obstacles shorten a move (the lidar watches while driving
 MIN_FORWARD_M = 0.05
 MAX_TURN_DEG = 360.0
 MAX_SEQUENCE = 20
+REVISIT_BUDGET_M = (1.0, 40.0, 8.0)  # min, max, default metres of driving for one revisit round
+REVISIT_POLICIES = ("ours", "age", "quality")
 MAX_SCAN_OBJECTS = 8  # one detector call per object per picture (~0.2 s each)
 FIND_STANDOFF_M = (0.10, 1.0, 0.30)  # min, max, default gap left between the bumper and the object
 FIND_MAX_RANGE_M = (0.5, 50.0, 25.0)  # backstop on total driving; the real stop is "no progress" (executor)
@@ -20,6 +22,8 @@ KINDS = {
     "dock": "Dock",
     "return_home": "Return to start / dock",
     "find": "Find an object",
+    "verify": "Check a remembered object",
+    "revisit": "Revisit (check what may have changed)",
     "sequence": "Sequence",
 }
 
@@ -101,6 +105,29 @@ def validate(kind, params=None, _nested=False):
             "approach": _bool(params, "approach", True),
             "standoff": round(float(_number(params, "standoff", lo, hi, default)), 3),
             "max_range": round(float(_number(params, "max_range", rlo, rhi, rdefault)), 3),
+            "use_memory": _bool(params, "use_memory", True),
+        }
+    if kind == "verify":
+        from .detector import clean_query
+
+        if params.get("id") is not None:
+            try:
+                return {"id": int(params["id"])}
+            except (TypeError, ValueError):
+                raise CommandError("'id' must be a memory entry number") from None
+        obj = clean_query(params.get("object") if isinstance(params.get("object"), str) else "")
+        if not obj:
+            raise CommandError("say what to check, e.g. \"mug\"")
+        return {"object": obj}
+    if kind == "revisit":
+        lo, hi, default = REVISIT_BUDGET_M
+        policy = params.get("policy", "ours")
+        if policy not in REVISIT_POLICIES:
+            raise CommandError(f"'policy' must be one of {', '.join(REVISIT_POLICIES)}")
+        return {
+            "budget": round(float(_number(params, "budget", lo, hi, default)), 2),
+            "policy": policy,
+            "return": _bool(params, "return", True),
         }
     if kind == "return_home":
         return {"check_clear": _bool(params, "check_clear", True)}
@@ -136,6 +163,10 @@ def describe(kind, params):
         return f"Scan 360° ({params['steps']} pictures)" + (f", looking for {', '.join(objs)}" if objs else "")
     if kind == "find":
         return f"Find \"{params['object']}\"" + (" and go to it" if params.get("approach", True) else "")
+    if kind == "verify":
+        return f"Check the remembered {params.get('object') or '#' + str(params.get('id'))}"
+    if kind == "revisit":
+        return f"Revisit ({params['policy']}, {params['budget']:g} m)"
     if kind == "sequence":
         return " → ".join(describe(s["kind"], s["params"]) for s in params["steps"])
     return KINDS.get(kind, kind)

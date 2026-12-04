@@ -10,15 +10,16 @@ import math
 import threading
 import time
 
+from django.conf import settings
 from django.db import close_old_connections, connections, transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from . import memory, pathplan, planner, vision
+from . import memory, pathplan, planner, revisit, revisit_app, vision
 from .archive import save_photo
 from .commands import describe, validate
 from .detector import DetectorError, get_detector
-from .models import Job, Trip, Waypoint
+from .models import Job, ObjectMemory, Trip, Waypoint
 from .robot import RobotError, get_robot
 
 logger = logging.getLogger(__name__)
@@ -407,11 +408,17 @@ def _fill_distance(det, expected):
 
 
 SENSOR_WAIT = 30.0  # s; the TurtleBot's power saver stops the camera and lidar on the dock, and they take a while
+CAMERA_NUDGE = 10.0  # s without camera frames before restarting the camera (it can stay stuck after a power cycle)
 
 
-def _wait_for_sensors(ctx, timeout=SENSOR_WAIT):
-    """After undocking, wait until the lidar and a camera are streaming again."""
-    end = time.monotonic() + timeout
+def _wait_for_sensors(ctx, timeout=SENSOR_WAIT, nudge_after=None):
+    """After undocking, wait until the lidar and a camera are streaming again. If the camera stays silent, restart
+    it once and give it the full wait again."""
+    if nudge_after is None:
+        nudge_after = CAMERA_NUDGE
+    start = time.monotonic()
+    end = start + timeout
+    restarted = False
     while True:
         ctx.check()
         ctx.robot.warm_camera()
@@ -421,6 +428,15 @@ def _wait_for_sensors(ctx, timeout=SENSOR_WAIT):
         scan_ok = s.get("scan_age") is not None and s["scan_age"] < 1.0
         if cam_ok and scan_ok:
             return
+        if not cam_ok and not restarted and time.monotonic() - start > nudge_after:
+            restarted = True
+            logger.info("no camera frames %.0f s after undocking, restarting the camera", nudge_after)
+            try:
+                ctx.robot.restart_camera()
+            except RobotError as e:
+                logger.warning("camera restart failed: %s", e)
+            end = time.monotonic() + timeout
+            continue
         if time.monotonic() > end:
             missing = " and ".join(n for n, ok in (("camera", cam_ok), ("lidar", scan_ok)) if not ok)
             raise RobotError(f"the {missing} didn't start within {timeout:.0f} s of leaving the dock")
@@ -434,21 +450,18 @@ def do_find(ctx, p):
         do_undock(ctx, {})
     _wait_for_sensors(ctx)
 
-    # 1. Search: pictures all the way round, overlapping, until the object shows up.
-    photo, data, dets = ctx.look(query, scan_index=0)
-    step = max(20.0, min(60.0, vision.horizontal_fov_deg(data) * 0.8))
-    n = math.ceil(360.0 / step)
-    step = 360.0 / n
-    looked = 1
-    while not dets:
-        if looked >= n:
-            raise RobotError(
-                f"couldn't see \"{query}\" anywhere around the robot{_ids(ctx)}. Try another spot or describe "
-                "it differently (e.g. \"blue cup\" instead of \"mug\")"
-            )
-        ctx.rotate(step)
-        photo, data, dets = ctx.look(query, scan_index=looked)
-        looked += 1
+    # 1. Search. First where the memory says it was (most likely spot per metre first, skipping spots it has
+    # probably been moved from); then all the way round from here; then from the search spots.
+    if p.get("use_memory", True):
+        found = _request_search(ctx, query, p.get("max_range", 25.0))
+    else:
+        found = _look_all_round(ctx, query)
+    if found is None:
+        raise RobotError(
+            f"couldn't see \"{query}\" anywhere around the robot{_ids(ctx)}. Try another spot or describe "
+            "it differently (e.g. \"blue cup\" instead of \"mug\")"
+        )
+    photo, data, dets = found
     target = _pick(dets)
     seen = f"Saw \"{query}\" (score {target['score']:.2f}) in photo #{photo.id}"
 
@@ -611,10 +624,14 @@ def do_find(ctx, p):
     last = ctx.photo()
     pose = ctx.robot.pose()
     gap = max(math.hypot(goal[0] - pose.x, goal[1] - pose.y) - BODY_FRONT, 0.0)
-    # the approach's blended estimate is the best position it has: remember it as a strong sighting
+    # the approach's blended estimate is the best position it has: remember it as a strong sighting. Whoever
+    # asked for it probably takes it now, so the policy treats it as likely moved from here on.
     try:
-        memory.record_sighting(query, goal, target["score"], (pose.x, pose.y), ctx.map_frame(),
-                               distance=gap + BODY_FRONT, photo=last, weight=2.0)
+        e = memory.record_sighting(query, goal, target["score"], (pose.x, pose.y), ctx.map_frame(),
+                                   distance=gap + BODY_FRONT, photo=last, weight=2.0)
+        if e is not None and getattr(settings, "REVISIT_TOUCH_ON_FIND", True):
+            e.touched = timezone.now()
+            e.save(update_fields=["touched"])
     except Exception:  # noqa: BLE001
         logger.exception("object memory: couldn't record the end of a Find")
     how = "" if legs <= 1 else f" along a planned route ({legs} legs)"
@@ -624,6 +641,306 @@ def do_find(ctx, p):
             f"safely reach, about {gap:.2f} m from it, and is facing it{_ids(ctx)}."
         )
     return f"{seen}. Drove {travelled:.2f} m{how} and stopped about {gap:.2f} m in front of it{_ids(ctx)}."
+
+
+# ---------------------------------------------------------------- going back to remembered places
+
+NAV_MAX_LEGS = 25
+VIEW_RADII = (1.0, 1.3, 0.8)  # m from a remembered object to look at it from
+CHECK_TURNS = (0.0, 35.0, -70.0)  # pictures: straight at it, then either side (covers +-56 deg with a 42 deg camera)
+FOUND_R = 0.7  # m: the object seen this close to where it was remembered counts as "still there"
+LOOK_LABELS = 6  # labels searched for in an all-round look during idle time (one detector call each per picture)
+
+
+def _obstacles(ctx):
+    pose, points = ctx.robot.scan()
+    learned = pathplan.drop_seen_through((pose.x, pose.y), points, ctx.robot.map_points())
+    return pose, points + learned
+
+
+def _viewpoint(target, points, here):
+    """A spot 0.8-1.3 m from target with room for the robot (outside the planner's keep-out), nearest to here."""
+    best, best_d = None, math.inf
+    for r in VIEW_RADII:
+        for k in range(16):
+            a = 2 * math.pi * k / 16
+            v = (target[0] + r * math.cos(a), target[1] + r * math.sin(a))
+            if any(math.dist(v, q) < pathplan.KEEP_OUT + 0.05 for q in points):
+                continue
+            d = math.dist(v, here)
+            if d < best_d:
+                best, best_d = v, d
+        if best is not None:
+            return best
+    return None
+
+
+def _navigate(ctx, goal, what, radius=0.1, max_travel=25.0):
+    """Drive to within `radius` of goal (odom) along planned routes, with the same guards as Find's approach:
+    stops for things in the way, remembers where it got stuck and plans around it, gives up when it stops getting
+    closer. Returns metres driven."""
+    travelled, stalls, dodges, no_go, seen = 0.0, 0, 0, [], {}
+    best, no_progress = math.inf, 0
+    for _ in range(NAV_MAX_LEGS):
+        ctx.check()
+        pose, points = ctx.robot.scan()
+        here = (pose.x, pose.y)
+        dist = math.dist(here, goal)
+        if dist <= radius + 0.08:
+            return travelled
+        for x, y in points:
+            seen.setdefault((round(x / 0.05), round(y / 0.05)), (x, y))
+        learned = pathplan.drop_seen_through(here, points, ctx.robot.map_points())
+        pts = list(seen.values()) + learned + _no_go_points(no_go)
+        route = pathplan.plan(here, goal, radius, pts)
+        if route is None:
+            closest = pathplan.plan_closest(here, goal, pts)
+            if closest is None or not closest[0] or closest[1] > dist - 0.1:
+                if travelled:
+                    return travelled  # as close as it can get
+                raise RobotError(f"no clear way to {what}")
+            route = closest[0]
+        if not route:
+            return travelled
+        budget = FIND_MAX_LEG
+        while route and budget >= 0.05:
+            wx, wy = route[0]
+            pose = ctx.robot.pose()
+            turn = planner.wrap(math.atan2(wy - pose.y, wx - pose.x) - pose.yaw)
+            if abs(math.degrees(turn)) > 3.0:
+                ctx.rotate(math.degrees(turn))
+            remaining = math.hypot(wx - pose.x, wy - pose.y)
+            step = min(remaining, budget)
+            if step < 0.03:
+                route.pop(0)
+                continue
+            r = ctx.drive(step, check_clear=True, allow=("stalled",))
+            moved = _moved(r)
+            moved = step if moved is None else moved
+            travelled += moved
+            budget -= moved
+            if travelled > max_travel:
+                raise RobotError(f"drove {travelled:.1f} m without reaching {what}")
+            raw = r.raw or {}
+            if r.outcome == "stalled":
+                stalls += 1
+                if stalls > 3:
+                    raise RobotError(f"got stuck {stalls} times on the way to {what}")
+                no_go.append(_ahead(r.pose_after or ctx.robot.pose(), BODY_FRONT + 0.05))
+                ctx.rotate(180.0)
+                stuck = ctx.robot.pose()
+                ctx.forget_spot((stuck.x, stuck.y))
+                break
+            if r.outcome == "obstacle":
+                dodges += 1
+                if dodges > FIND_MAX_DODGES:
+                    raise RobotError(f"kept finding new obstacles on the way to {what}")
+                break
+            if raw.get("shortened") and moved < step - 0.03:
+                no_go.append(_ahead(r.pose_after or ctx.robot.pose(), BODY_FRONT + 0.10))
+                break
+            if step >= remaining - 0.03:
+                route.pop(0)
+        pose = ctx.robot.pose()
+        d = math.dist((pose.x, pose.y), goal)
+        if d < best - FIND_PROGRESS:
+            best, no_progress = d, 0
+        else:
+            no_progress += 1
+            if no_progress >= FIND_NO_PROGRESS:
+                return travelled  # close enough to look from, or boxed in: the caller looks from here
+    return travelled
+
+
+def _face(ctx, xy):
+    pose = ctx.robot.pose()
+    turn = math.degrees(planner.wrap(math.atan2(xy[1] - pose.y, xy[0] - pose.x) - pose.yaw))
+    if abs(turn) > FIND_CENTER_DEG:
+        ctx.rotate(turn)
+
+
+def _check_entry(ctx, entry, m2o, label=None, stop_when_found=True):
+    """Go and look at one remembered object: viewpoint 0.8-1.3 m from it, three pictures. Logs a MemoryCheck and
+    updates the entry. Returns (found, metres driven, (photo, data, dets) of the picture that showed it or None)."""
+    label = label or entry.label
+    seen_before = entry.last_seen
+    target = memory.to_odom((entry.x, entry.y), m2o)
+    pose, pts = _obstacles(ctx)
+    here = (pose.x, pose.y)
+    travelled = 0.0
+    if math.dist(here, target) > 1.6 or any(math.dist(here, q) < 0.25 for q in [target]):
+        vp = _viewpoint(target, pts, here)
+        if vp is None:
+            raise RobotError(f"nowhere clear to look at the remembered {entry.label} from")
+        travelled = _navigate(ctx, vp, f"the remembered {entry.label}")
+    _face(ctx, target)
+    hit = None
+    for k, turn in enumerate(CHECK_TURNS):
+        if turn:
+            ctx.rotate(turn)
+        photo, data, dets = ctx.look(label)
+        pose_now = data.pose or ctx.robot.pose()
+        near = [d for d in dets if (xy := _to_odom(d, pose_now)) is not None and math.dist(xy, target) <= FOUND_R]
+        if near:
+            hit = (photo, data, near)
+            if stop_when_found:
+                break
+    if hit is not None:
+        _face(ctx, target)
+    entry.refresh_from_db()
+    revisit_app.record_check(entry, found=hit is not None, job=ctx.job, seen_before=seen_before)
+    ids = ctx.result.setdefault("checked", [])
+    ids.append({"id": entry.id, "label": entry.label, "found": hit is not None})
+    return hit is not None, travelled, hit
+
+
+def _frame_and_m2o(ctx):
+    m2o = ctx.map_frame()
+    return ("odom" if m2o is None else "map"), m2o
+
+
+def _request_search(ctx, query, budget):
+    """Find step 1, one queue (search theory): remembered spots (chance = p_valid) and places to look all round
+    from - here first of all, then the search spots (chance = the rest, spread by where moved things turn up) -
+    always taking the best chance per metre next. Returns the sighting (photo, data, dets) or None."""
+    frame, m2o = _frame_and_m2o(ctx)
+    entries = {e.id: e for e in ObjectMemory.objects.filter(frame=frame, label=query, status=ObjectMemory.PRESENT)}
+    cands = [revisit_app.belief_of(e) for e in entries.values()]
+    pose = ctx.robot.pose()
+    here = memory.to_map((pose.x, pose.y), m2o)
+    spots = [revisit.Spot(*here)] + [s for s in revisit_app.search_spots(frame) if math.dist((s.x, s.y), here) > 0.8]
+    model = revisit_app.change_model(frame)
+    policy = revisit.OursPolicy()
+    spent = 0.0
+    while spent <= budget:
+        ctx.check()
+        pose = ctx.robot.pose()
+        here = memory.to_map((pose.x, pose.y), m2o)
+        pick = policy.request_next(cands, spots, here, revisit_app.travel, revisit_app.now_h(), model)
+        if pick is None:
+            return None
+        kind, item = pick
+        if kind == "check":
+            cands.remove(item)
+            try:
+                found, d, hit = _check_entry(ctx, entries[item.id], m2o, label=query)
+            except RobotError as e:
+                if "stopped" in str(e).lower():
+                    raise
+                logger.info("find: couldn't check the remembered %s: %s", query, e)
+                continue
+            spent += d
+            if found:
+                ctx.result["from_memory"] = True
+                return hit
+        else:
+            spots.remove(item)
+            goal = memory.to_odom((item.x, item.y), m2o)
+            if math.dist((pose.x, pose.y), goal) > 0.5:
+                try:
+                    spent += _navigate(ctx, goal, "a search spot", radius=0.3)
+                except RobotError as e:
+                    if "stopped" in str(e).lower():
+                        raise
+                    logger.info("find: skipped a search spot: %s", e)
+                    continue
+            found = _look_all_round(ctx, query)
+            if found is not None:
+                return found
+    return None
+
+
+def _look_all_round(ctx, query, scan_index=0):
+    """Pictures all the way round, overlapping, until `query` shows up. Returns (photo, data, dets) or None."""
+    photo, data, dets = ctx.look(query, scan_index=scan_index)
+    step = max(20.0, min(60.0, vision.horizontal_fov_deg(data) * 0.8))
+    n = math.ceil(360.0 / step)
+    step = 360.0 / n
+    looked = 1
+    while not dets:
+        if looked >= n:
+            return None
+        ctx.rotate(step)
+        photo, data, dets = ctx.look(query, scan_index=scan_index + looked)
+        looked += 1
+    return photo, data, dets
+
+
+def do_verify(ctx, p):
+    """Go back and check remembered objects: is it still where the memory says?"""
+    if ctx.robot.status().get("docked"):
+        do_undock(ctx, {})
+    _wait_for_sensors(ctx)
+    frame, m2o = _frame_and_m2o(ctx)
+    qs = ObjectMemory.objects.filter(frame=frame, status=ObjectMemory.PRESENT)
+    qs = qs.filter(id=p["id"]) if p.get("id") else qs.filter(label=p["object"])
+    entries = list(qs[:4])
+    if not entries:
+        what = f"#{p['id']}" if p.get("id") else f"\"{p['object']}\""
+        raise RobotError(f"nothing remembered as {what} that is still thought to be there")
+    lines = []
+    for e in entries:
+        found, d, _ = _check_entry(ctx, e, m2o, stop_when_found=True)
+        lines.append(f"{e.label} #{e.id}: {'still there' if found else 'not there any more'}")
+    return "Checked " + "; ".join(lines) + f"{_ids(ctx)}."
+
+
+def do_revisit(ctx, p):
+    """Idle time: spend up to `budget` metres looking at whatever the policy says is most worth it - remembered
+    objects that may have moved (and, for 'ours', places where moved things tend to turn up)."""
+    started_docked = bool(ctx.robot.status().get("docked"))
+    if started_docked:
+        do_undock(ctx, {})
+    _wait_for_sensors(ctx)
+    frame, m2o = _frame_and_m2o(ctx)
+    policy = revisit.make_policy(p["policy"])
+    demand = revisit_app.demand()
+    labels = [lab for lab, _ in sorted(demand.items(), key=lambda kv: -kv[1])][:LOOK_LABELS]
+    left = p["budget"]
+    done = []
+    looked_spots = set()
+    while left > 0.3:
+        ctx.check()
+        entries = {e.id: e for e in ObjectMemory.objects.filter(frame=frame)}
+        beliefs = [revisit_app.belief_of(e) for e in entries.values()]
+        spots = [s for s in revisit_app.search_spots(frame) if (round(s.x, 1), round(s.y, 1)) not in looked_spots]
+        pose = ctx.robot.pose()
+        here = memory.to_map((pose.x, pose.y), m2o)
+        model = revisit_app.change_model(frame)
+        pick = policy.maintenance_pick(beliefs, spots, here, left, revisit_app.travel, revisit_app.now_h(), model,
+                                       demand, view=lambda b: (b.x, b.y))
+        if pick is None:
+            break
+        kind, item = pick
+        try:
+            if kind == "check":
+                found, d, _ = _check_entry(ctx, entries[item.id], m2o)
+                done.append(f"{item.label} {'still there' if found else 'gone'}")
+            else:
+                goal = memory.to_odom((item.x, item.y), m2o)
+                d = _navigate(ctx, goal, "a search spot", radius=0.3)
+                for i in range(6):
+                    _look_many(ctx, labels, scan_index=i)
+                    ctx.rotate(60.0)
+                looked_spots.add((round(item.x, 1), round(item.y, 1)))
+                ctx.result.setdefault("looks", []).append({"x": item.x, "y": item.y, "n": item.looks + 1})
+                done.append("looked around a search spot")
+        except RobotError as e:
+            if "stopped" in str(e).lower():
+                raise
+            logger.info("revisit: skipped %s: %s", kind, e)
+            done.append(f"skipped one ({e})")
+            d = 1.0
+            if kind == "check":
+                entries[item.id].last_checked = timezone.now()
+                entries[item.id].save(update_fields=["last_checked"])
+            else:
+                looked_spots.add((round(item.x, 1), round(item.y, 1)))
+        left -= d + revisit.LOOK_COST
+    msg = f"Revisit ({p['policy']}, {p['budget']:g} m): " + ("; ".join(done) if done else "nothing worth checking")
+    if started_docked and p.get("return", True):
+        msg += ". " + do_return_home(ctx, {"check_clear": True})
+    return msg + f"{_ids(ctx)}."
 
 
 def _ahead(pose, d):
@@ -688,6 +1005,8 @@ HANDLERS = {
     "dock": do_dock,
     "return_home": do_return_home,
     "find": do_find,
+    "verify": do_verify,
+    "revisit": do_revisit,
     "sequence": do_sequence,
 }
 

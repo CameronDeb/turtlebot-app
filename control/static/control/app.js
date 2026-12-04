@@ -42,6 +42,7 @@
       case "undock": return { kind: "undock", params: {} };
       case "dock": return { kind: "dock", params: {} };
       case "return_home": return { kind: "return_home", params: { check_clear: checkClear } };
+      case "revisit": return { kind: "revisit", params: { budget: 8, policy: "ours" } };
     }
     return null;
   }
@@ -118,12 +119,23 @@
         new Date(m.last_seen).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: TB.timeZone }),
         String(m.views),
         m.status === "present" ? "seen there" : "not there",
+        m.status === "present" ? `${Math.round(100 * (m.p_valid || 0))}%` : "–",
       ];
       for (const c of cells) {
         const td = document.createElement("td");
         td.textContent = c;
         tr.appendChild(td);
       }
+      const act = document.createElement("td");
+      if (m.status === "present") {
+        const b = document.createElement("button");
+        b.className = "btn secondary small";
+        b.type = "button";
+        b.textContent = "Check";
+        b.addEventListener("click", () => send({ kind: "verify", params: { id: m.id } }));
+        act.appendChild(b);
+      }
+      tr.appendChild(act);
       if (m.photo_url) {
         const a = document.createElement("a");
         a.href = m.photo_url;
